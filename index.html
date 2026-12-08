@@ -14,6 +14,7 @@
         font-family: sans-serif;
       }
       #camera-button {
+        display: none; /* ふだんは出さない。カメラが失敗したときだけ、JavaScriptが出す */
         font: inherit; font-size: 14px; font-weight: 700;
         padding: 10px 14px; border: 0; border-radius: 8px;
         background: #e8368f; color: #fff; cursor: pointer;
@@ -26,7 +27,7 @@
       #camera-video {
         display: none; width: 96px; height: 72px; object-fit: cover;
         border-radius: 6px; background: #000; transform: scaleX(-1);
-        pointer-events: none;
+        pointer-events: none; opacity: 0; /* 映像の表示は、Unityの設定で切り替える */
       }
 
       /* 名前を入れる窓（Unityの名前の欄を押したときだけ出る） */
@@ -212,6 +213,13 @@
         var lastTime = -1;
         var active = false;      // Unityの練習画面が出ているか
         var session = 0;         // カメラを始める/止めるたびに増える番号（古い処理を無効にする）
+        var previewOn = false;   // カメラ映像を画面に表示するか(最初はオフ。Unityから切り替える)
+        var loadingPromise = null; // 顔認識の部品を読み込み中の処理
+
+        // 映像の表示/非表示(非表示でも、カメラと顔認識は動き続ける)
+        function applyPreview() {
+          video.style.opacity = previewOn ? "1" : "0";
+        }
 
         function setLabel(text) {
           label.textContent = text;
@@ -289,6 +297,11 @@
         async function startStream() {
           var mySession = ++session;
 
+          if (stream) {
+            stream.getTracks().forEach(function (t) { t.stop(); });
+            stream = null;
+          }
+
           try {
             setLabel("カメラを「許可」してください");
             var s = await navigator.mediaDevices.getUserMedia({
@@ -311,6 +324,7 @@
             }
 
             video.style.display = "block";
+            applyPreview();
             button.style.display = "none";
             setLabel("");
             lastTime = -1;
@@ -319,11 +333,46 @@
           } catch (e) {
             if (mySession === session) {
               console.error(e);
-              setLabel("失敗: " + (e && e.message ? e.message : e));
+              if (e && e.name === "NotAllowedError") {
+                setLabel("カメラが許可されていません。ブラウザの設定で許可してください");
+              } else {
+                setLabel("失敗: " + (e && e.message ? e.message : e));
+              }
               showButton();
             }
             return false;
           }
+        }
+
+        // 顔認識の部品を読み込む(一度だけ。同時に呼ばれても、読み込みは1回)
+        function loadLandmarker() {
+          if (landmarker) return Promise.resolve();
+          if (loadingPromise) return loadingPromise;
+
+          loadingPromise = (async function () {
+            var mp = await import(MODULE_URL);
+            var vision = await mp.FilesetResolver.forVisionTasks(WASM_URL);
+            landmarker = await createLandmarker(mp, vision);
+          })().catch(function (e) {
+            loadingPromise = null;
+            throw e;
+          });
+
+          return loadingPromise;
+        }
+
+        // カメラの許可を求めて始める + 顔認識の部品を読み込む(ボタンは使わない)
+        function begin() {
+          button.style.display = "none";
+          startStream();
+
+          loadLandmarker().catch(function (e) {
+            console.error(e);
+            if (active) {
+              setLabel("失敗: " + (e && e.message ? e.message : e));
+              showButton();
+            }
+          });
         }
 
         // Unityから呼ばれる：練習画面が出たら true、出ていなければ false
@@ -333,14 +382,7 @@
           if (active) {
             ui.style.display = "flex";
             setLabel("");
-
-            if (landmarker) {
-              // 顔認識の部品は読み込み済みなので、ボタンなしで、カメラを自動で始める
-              button.style.display = "none";
-              startStream();
-            } else {
-              showButton();
-            }
+            begin();   // 練習画面が出たら、すぐにカメラの許可を求める
           } else {
             stopStream();
             sendSmile(0);
@@ -349,28 +391,17 @@
           }
         };
 
-        button.addEventListener("click", async function () {
-          button.disabled = true;
-          try {
-            if (!landmarker) {
-              setLabel("読み込み中…(初回は数十秒かかります)");
-              var mp = await import(MODULE_URL);
-              var vision = await mp.FilesetResolver.forVisionTasks(WASM_URL);
-              landmarker = await createLandmarker(mp, vision);
-            }
+        // Unityから呼ばれる：カメラ映像を画面に表示するか(true=表示 / false=非表示)
+        window.nicoSetCameraPreview = function (on) {
+          previewOn = !!on;
+          applyPreview();
+        };
 
-            // 読み込んでいる間に、練習画面を出たときは、カメラは始めない
-            if (!active) {
-              button.disabled = false;
-              return;
-            }
-
-            await startStream();
-          } catch (e) {
-            console.error(e);
-            setLabel("失敗: " + (e && e.message ? e.message : e));
-            showButton();
-          }
+        // 失敗したときだけ出る「もう一度」のボタン
+        button.addEventListener("click", function () {
+          if (!active) return;
+          setLabel("");
+          begin();
         });
       })();
     </script>
